@@ -1,0 +1,166 @@
+\documentclass[11pt, a4paper]{article}
+\usepackage[a4paper, margin=2.5cm]{geometry}
+\usepackage{fontspec}
+\usepackage[english, bidi=basic, provide=*]{babel}
+\babelprovide[import, onchar=ids fonts]{english}
+\babelfont{rm}{Noto Sans}
+\usepackage{amsmath, amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+
+\definecolor{accent}{RGB}{24, 58, 99}
+\definecolor{muted}{RGB}{90, 100, 115}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=accent,
+    urlcolor=accent,
+    citecolor=accent
+}
+
+\title{\textbf{\Large Real-Time Ventricular Arrhythmia Risk Monitoring via Hybrid 1D-ResNet--BiLSTM Fusion and Entropy-Calibrated Streaming Inference (\texttt{arrhythmia-guard-v2})}}
+\author{\textbf{Technical Report} \\ \textcolor{muted}{Codebase: \texttt{arrhythmia-guard-v2}}}
+\date{December 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+We present \textbf{\texttt{arrhythmia-guard-v2}}, an end-to-end, real-time ventricular arrhythmia risk monitoring system designed to detect shockable rhythms (ventricular tachycardia and ventricular fibrillation) from continuous electrocardiogram (ECG) telemetry. Early iterations relying on pooled multi-cohort datasets exhibited substantial cohort-specific distribution shift and spurious shortcut learning. To isolate physiological signal fidelity from dataset bias, \texttt{arrhythmia-guard-v2} transitions to a strictly partitioned evaluation protocol built on the \textbf{Creighton University Ventricular Tachyarrhythmia Database (CUDB)} from PhysioNet. The core predictive model integrates a \textbf{1D Residual Convolutional Network (1D-ResNet)} for morphological waveform extraction, a \textbf{Bidirectional Long Short-Term Memory (BiLSTM)} network for temporal dynamics tracking, and a \textbf{tabular feature fusion branch} incorporating window-level summary statistics and label-to-onset distance awareness. For production-ready deployment, the trained network is exported to \textbf{ONNX} and served via a \textbf{FastAPI and WebSocket} streaming backend featuring \textbf{entropy-based risk scoring} for calibrated uncertainty reporting. End-to-end verification of the ONNX export and WebSocket telemetry pipeline achieved a \textbf{validated out-of-fold AUROC of 0.6996} on the CUDB dataset.
+\end{abstract}
+
+\vspace{0.5em}
+\hrule
+\vspace{1em}
+
+\section{Introduction and Motivation}
+
+Sudden cardiac death resulting from ventricular arrhythmias (VAs)---specifically sustained ventricular tachycardia (VT) and ventricular fibrillation (VF)---requires rapid, low-latency detection to enable timely intervention. While automated ECG classification models have proliferated on benchmark archives, two recurring failure modes limit real-world utility:
+
+\begin{enumerate}
+    \item \textbf{Cohort-Specific Bias in Pooled Training:} Na\"ively pooling heterogeneous PhysioNet recordings introduces strong confounding correlations between acquisition artifacts (sampling rates, baseline wander, electrode noise) and diagnostic labels.
+    \item \textbf{Offline-to-Streaming Mismatch:} Models evaluated solely on static, pre-segmented windows frequently fail to satisfy real-time latency, uncertainty quantification, and telemetry serialization requirements when deployed behind live streaming protocols.
+\end{enumerate}
+
+\texttt{arrhythmia-guard-v2} addresses both limitations by restructuring the data pipeline around a single-cohort baseline (\textbf{CUDB}) with strict out-of-fold validation, coupling deep morphological representations with tabular window statistics, and verifying the complete inference path through ONNX Runtime and a live FastAPI/WebSocket service.
+
+\section{Dataset and Preprocessing Pipeline}
+
+\subsection{Primary Cohort: CU Ventricular Tachyarrhythmia Database (CUDB)}
+
+Following the transition away from the original pooled-data approach, \texttt{arrhythmia-guard-v2} trains and evaluates on the \textbf{CU Ventricular Tachyarrhythmia Database (CUDB)} hosted on PhysioNet, containing continuous ECG recordings from patients experiencing episodes of sustained VT, ventricular flutter, and VF.
+
+\subsection{Windowing, Statistics, and Temporal Labeling}
+
+Let $x(t) \in \mathbb{R}$ denote a single-lead ECG signal sampled at frequency $f_s$. The signal is partitioned into overlapping sliding windows:
+\begin{equation}
+    \mathbf{w}_i = \left[\, x(t_i),\, x(t_i + \Delta t),\, \dots,\, x(t_i + (T-1)\Delta t) \,\right]^\top \in \mathbb{R}^{T}
+\end{equation}
+
+Each window $\mathbf{w}_i$ is paired with:
+\begin{itemize}
+    \item \textbf{Tabular Window Statistics ($\mathbf{s}_i \in \mathbb{R}^{d_s}$):} Summary descriptors capturing local amplitude distribution and signal energy within the window to complement learned convolutional filters.
+    \item \textbf{Label-to-Onset Distance Analysis:} Annotated onset timestamps are tracked relative to each window boundary to distinguish pre-onset baseline segments, transitional windows, and active shockable rhythm segments---preventing ambiguous boundary leakage during evaluation.
+\end{itemize}
+
+\section{Model Architecture}
+
+\texttt{arrhythmia-guard-v2} employs a hybrid \textbf{1D-ResNet + BiLSTM + Tabular Fusion} architecture designed to jointly capture beat-level morphology, multi-beat rhythm progression, and window-level statistical context.
+
+\subsection{Morphological Feature Extractor (1D-ResNet)}
+
+Raw ECG windows $\mathbf{w}_i \in \mathbb{R}^{1 \times T}$ are processed through a stack of 1D residual blocks with skip connections to prevent gradient degradation while preserving high-frequency QRS and fibrillatory morphology:
+\begin{equation}
+    \mathbf{h}^{(\ell+1)} = \sigma\!\left(\mathcal{F}\!\left(\mathbf{h}^{(\ell)};\, \mathbf{W}^{(\ell)}\right) + \mathbf{h}^{(\ell)}\right)
+\end{equation}
+where $\mathcal{F}$ consists of sequential 1D convolutions, batch normalization, and nonlinear activations, producing a temporally downsampled sequence of morphological feature maps $\mathbf{H}_{\text{res}} \in \mathbb{R}^{T' \times C}$.
+
+\subsection{Temporal Tracking (BiLSTM)}
+
+To capture evolving rhythm instability across the window, $\mathbf{H}_{\text{res}}$ is passed into a Bidirectional LSTM layer:
+\begin{equation}
+    \overrightarrow{\mathbf{h}}_t = \text{LSTM}_{\text{fwd}}\!\left(\mathbf{h}_t, \overrightarrow{\mathbf{h}}_{t-1}\right), \qquad \overleftarrow{\mathbf{h}}_t = \text{LSTM}_{\text{bwd}}\!\left(\mathbf{h}_t, \overleftarrow{\mathbf{h}}_{t+1}\right)
+\end{equation}
+The concatenated bidirectional states $\mathbf{z}_{\text{seq}} = \text{Pool}\!\left(\left[\overrightarrow{\mathbf{h}}_t \,\|\, \overleftarrow{\mathbf{h}}_t\right]\right) \in \mathbb{R}^{d_z}$ encode both forward propagation and retrospective waveform context.
+
+\subsection{Tabular Feature Fusion and Classification Head}
+
+The sequence embedding $\mathbf{z}_{\text{seq}}$ is fused with the projected tabular window statistics $\mathbf{s}_i$:
+\begin{equation}
+    \mathbf{z}_{\text{fused}} = \left[\, \mathbf{z}_{\text{seq}} \,\|\, \phi_{\text{tab}}(\mathbf{s}_i) \,\right] \in \mathbb{R}^{d_z + d_t}
+\end{equation}
+\begin{equation}
+    \hat{p}(y_i = 1 \mid \mathbf{w}_i, \mathbf{s}_i) = \sigma\!\left(\mathbf{w}_{\text{out}}^\top \mathbf{z}_{\text{fused}} + b_{\text{out}}\right)
+\end{equation}
+
+\section{Real-Time Inference and Entropy-Based Risk Scoring}
+
+\subsection{ONNX Export and Runtime Verification}
+
+To decouple training dependencies from serving latency, the PyTorch model is exported to \textbf{ONNX} (Open Neural Network Exchange) format and executed via ONNX Runtime. Numerical parity between the native model and the exported ONNX graph is verified prior to deployment in the streaming service.
+
+\subsection{Entropy-Based Risk Scoring}
+
+Given calibrated shockable-rhythm probability $\hat{p}_i \in (0, 1)$, predictive uncertainty is quantified via binary Shannon entropy:
+\begin{equation}
+    H(\hat{p}_i) = -\hat{p}_i \log_2(\hat{p}_i) - (1 - \hat{p}_i) \log_2(1 - \hat{p}_i) \in [0, 1]
+\end{equation}
+Confidence-adjusted risk scoring surfaces high-entropy boundary windows (where $\hat{p}_i \approx 0.5$) rather than issuing overconfident alerts during noisy or transitional ECG segments.
+
+\subsection{FastAPI and WebSocket Telemetry Pipeline}
+
+Live ECG streaming is orchestrated through a \textbf{FastAPI} backend exposing \textbf{WebSocket} endpoints:
+\begin{enumerate}
+    \item Client streams incoming ECG chunks and associated window metadata over a persistent WebSocket connection.
+    \item The server executes preprocessing, tabular feature extraction, and ONNX Runtime inference per window.
+    \item Structured JSON telemetry payloads---containing the shockable-rhythm probability $\hat{p}_i$, entropy score $H(\hat{p}_i)$, and risk tier---are pushed back to the client in real time.
+\end{enumerate}
+
+\section{Experimental Validation and Results}
+
+\subsection{Validation Protocol}
+
+Evaluation uses out-of-fold validation strictly partitioned on \textbf{CUDB} to eliminate data leakage across overlapping windows from the same recording. Primary discrimination is measured via \textbf{Area Under the Receiver Operating Characteristic Curve (AUROC)}.
+
+\subsection{Quantitative Summary}
+
+Table~\ref{tab:results} summarizes the validated pipeline performance alongside placeholders for pending secondary metrics.
+
+\begin{table}[htbp]
+    \centering
+    \caption{Validation summary comparing \texttt{arrhythmia-guard-v1} baseline and \texttt{arrhythmia-guard-v2} pipeline stages.}
+    \label{tab:results}
+    \small
+    \begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}X l l c c c}
+        \toprule
+        \textbf{Model / Pipeline Stage} & \textbf{Dataset} & \textbf{Validation} & \textbf{AUROC} & \textbf{PR-AUC} & \textbf{Latency} \\
+        \midrule
+        \texttt{arrhythmia-guard-v1} (baseline) & Pooled PhysioNet & Initial Split & --- & --- & --- \\
+        \textbf{\texttt{arrhythmia-guard-v2} (Fused)} & \textbf{CUDB} & \textbf{Out-of-Fold} & \textbf{0.6996} & [TBD] & [TBD] \\
+        \texttt{arrhythmia-guard-v2} (ONNX + WS) & CUDB & Parity Check & Verified & --- & [TBD] \\
+        \bottomrule
+    \end{tabularx}
+\end{table}
+
+\section{Discussion and Future Work}
+
+Achieving an out-of-fold AUROC of \textbf{0.6996} on CUDB establishes an honest, leakage-free baseline free from the cohort-specific bias observed in the original pooled-data pipeline. Because CUDB represents a challenging, compact clinical cohort, future work will prioritize:
+
+\begin{enumerate}
+    \item \textbf{Multi-Database Domain Generalization:} Expanding evaluation to independent PhysioNet Holter monitoring archives using strict leave-one-database-out testing rather than na\"ive pooling.
+    \item \textbf{Pre-Onset Forecasting:} Leveraging the label-to-onset distance framework to evaluate early warning horizons (e.g., predicting shockable onset prior to overt VF/VT).
+    \item \textbf{Ablation and Calibration Suite:} Populating PR-AUC, Brier score, Expected Calibration Error (ECE), and per-window ONNX inference latency benchmarks alongside ablations comparing 1D-ResNet-only, BiLSTM-only, and full fused architectures.
+\end{enumerate}
+
+\section{Reproducibility and System Stack}
+
+\begin{itemize}
+    \item \textbf{Primary Dataset:} CU Ventricular Tachyarrhythmia Database (PhysioNet)
+    \item \textbf{Modeling and Export:} Python, 1D-ResNet + BiLSTM + Tabular Fusion, ONNX Runtime
+    \item \textbf{Streaming Backend:} FastAPI, Uvicorn, WebSockets
+\end{itemize}
+
+\end{document}

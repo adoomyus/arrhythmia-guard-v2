@@ -1,0 +1,24 @@
+# Python / macOS
+__pycache__/
+*.py[cod]
+*.egg-info/
+.DS_Store
+.venv/
+venv/
+
+# Raw & processed PhysioNet datasets (keep repo lightweight)
+data/raw/
+data/processed/*.npz
+
+# Optional: uncomment if you don't want to track large weights/ONNX binaries
+# checkpoints/*.pt
+# checkpoints/*.onnx
+
+# LaTeX build artifacts (keep .tex and final PDF in paper/)
+paper/*.aux
+paper/*.log
+paper/*.out
+paper/*.toc
+paper/*.fdb_latexmk
+paper/*.fls
+paper/*.synctex.gz
